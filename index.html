@@ -113,7 +113,10 @@
   textarea.editor::placeholder{color:#4B5C7A}
   #yesterday{min-height:200px}
   #today{min-height:220px}
-  #obstacles{min-height:96px}
+  #obstacles,#good{min-height:80px}
+  .col{overflow:auto}
+  .lark-copy a{color:#7C93FF;text-decoration:underline}
+  #repoStatus{padding:0 14px 10px}
 
   /* ---------- checklist (signature) ---------- */
   .list-wrap{overflow:auto; max-height:640px}
@@ -289,6 +292,10 @@
         <textarea class="editor" id="today" spellcheck="false" placeholder="- Review HexaSync GTM Strategy Documents&#10;    - Verify research and reports in GG Drive&#10;        - GTM: Sapo Customer Portfolio analysis"></textarea>
       </section>
 
+      <section class="panel obs" aria-label="Good">
+        <div class="panel-head"><h2>Good</h2></div>
+        <textarea class="editor" id="good" spellcheck="false" placeholder="Leave empty = N/A"></textarea>
+      </section>
       <section class="panel obs" aria-label="Obstacles">
         <div class="panel-head">
           <h2>Obstacles</h2>
@@ -323,8 +330,8 @@
       <details class="opts">
         <summary>Past days</summary>
         <div class="opts-body">
-          <ul class="hist" id="hist"></ul>
-          <p class="hint" id="histHint">Each &ldquo;Start next day&rdquo; saves the finished note here (last 60 days, in this browser only).</p>
+          <div class="btn-row"><button class="btn" id="refreshCloud" type="button">Refresh GitHub</button><button class="btn" id="loadLatest" type="button">Load latest</button></div><ul class="hist" id="cloudHist"></ul><ul class="hist" id="hist"></ul>
+          <p class="hint" id="histHint">Local history and GitHub history. Connect GitHub to load saved reports from any device.</p>
         </div>
       </details>
     </section>
@@ -335,17 +342,19 @@
         <h2>Standard output</h2>
         <div class="btn-row">
           <button class="btn accent" id="btnFormat" type="button" title="Switch output to Markdown">Markdown</button>
+          <button class="btn" id="btnRepo" type="button">Connect GitHub</button>
+          <button class="btn primary" id="btnSubmit" type="button">Submit</button>
           <button class="btn primary" id="btnCopy" type="button">Copy Lark</button>
         </div>
       </div>
       <div class="out-wrap"><div id="output"></div></div>
-      <p class="warn hidden" id="warn"></p>
+      <details class="opts" id="githubSettings"><summary>GitHub connection</summary><div class="opts-body"><p class="hint">huynhuyenthi/personalDNS-data · main · Private repository required</p><input id="githubToken" type="password" autocomplete="off" placeholder="Fine-grained access token" style="width:100%;padding:9px;background:var(--ink-2);color:var(--text);border:1px solid var(--line);border-radius:8px"><p class="hint">Token stays in memory only. Reconnect after reloading the page.</p><div class="btn-row"><button class="btn" id="connectCloud" type="button">Connect / Test</button><button class="btn" id="disconnectCloud" type="button">Disconnect</button></div></div></details><p class="warn hidden" id="warn"></p><p class="hint" id="repoStatus" role="status">Disconnected. Connect GitHub to submit and load cloud history.</p>
     </section>
 
   </div>
 
   <footer>
-    <span>Runs entirely in your browser &mdash; your note is saved to this browser only.</span>
+    <span>Drafts stay in this browser. Submit commits a dated JSON log to your private GitHub repository.</span>
     <span><kbd>Tab</kbd> to indent &middot; <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to copy</span>
   </footer>
 </div>
@@ -425,6 +434,26 @@ function shortenLarkTodoLinks(text){
   return cleaned + (cleaned ? " " : "") + "(" + ids.join(", ") + ")" + punctuation;
 }
 
+/* Retain full URL while displaying only the task ID. */
+function taskParts(text){
+  var links = [];
+  var clean = String(text || "").replace(/https:\/\/[^\s<>"']+/gi, function(url){
+    var tail = url.match(/[),.;!?]+$/); tail = tail ? tail[0] : "";
+    url = tail ? url.slice(0,-tail.length) : url;
+    var m = url.match(/^https:\/\/applink\.larksuite\.com\/client\/todo\/detail\?[^#]*[?&]suite_entity_num=(t[0-9A-Za-z_-]+)/i);
+    // First query parameter is also valid.
+    if (!m) m = url.match(/^https:\/\/applink\.larksuite\.com\/client\/todo\/detail\?suite_entity_num=(t[0-9A-Za-z_-]+)/i);
+    if (!m) return url + tail;
+    if (!links.some(function(x){return x.url === url;})) links.push({id:m[1],url:url});
+    return tail;
+  });
+  if (links.length) clean = clean.replace(/\(\s*\)/g, "").replace(/[ \t]+([,.;:!?])/g,"$1").replace(/[ \t]{2,}/g," ").replace(/[ \t]*[-|:;,][ \t]*$/, "").trim();
+  return {text:clean,links:links};
+}
+function linkedMarkdown(text){
+  var p=taskParts(text);
+  return p.text + (p.links.length ? (p.text ? " " : "") + "(" + p.links.map(function(x){return "["+x.id+"]("+x.url+")";}).join(", ") + ")" : "");
+}
 /* Items -> output lines. Lark uses 2 spaces and "-" at every level; Markdown keeps the existing style. */
 function formatItems(items, opts){
   opts = opts || {};
@@ -432,7 +461,8 @@ function formatItems(items, opts){
     var indent = typeof opts.indentSize === "number" ? opts.indentSize : 4;
     var pad = new Array(it.level * indent + 1).join(" ");
     var marker = opts.singleMarker ? "- " : ((it.level % 2 === 0) ? "- " : "+ ");
-    var itemText = opts.shortenLarkLinks ? shortenLarkTodoLinks(it.text) : it.text;
+    var itemText = opts.shortenLarkLinks ? linkedMarkdown(it.text) : it.text;
+    if (opts.boldRoots && it.level === 0 && !it.plain && itemText) itemText = "**" + itemText + "**";
     if (it.plain || opts.noBox) return pad + marker + itemText;
     return pad + marker + BOX[it.state] + (itemText ? " " + itemText : "");
   });
@@ -466,11 +496,13 @@ function carryUnfinished(text){
 }
 
 function buildReport(cfg){
-  var y = parseSection(cfg.yesterday), t = parseSection(cfg.today), o = parseSection(cfg.obstacles);
+  var y = parseSection(cfg.yesterday), t = parseSection(cfg.today), g = parseSection(cfg.good), o = parseSection(cfg.obstacles);
   var isLark = cfg.format !== "markdown";
-  var outputOpts = { shortenLarkLinks: true, indentSize: isLark ? 2 : 4, singleMarker: isLark };
+  var outputOpts = { boldRoots:true, shortenLarkLinks: true, indentSize: isLark ? 2 : 4, singleMarker: isLark };
   var yl = formatItems(y, outputOpts);
   var tl = formatItems(t, outputOpts);
+  var gl = formatItems(g, {noBox:true, shortenLarkLinks:true, indentSize:isLark?2:4,singleMarker:isLark});
+  if (!gl.length) gl = ["- N/A"];
   var ol = formatItems(o, { noBox: cfg.obstacleBox === false, shortenLarkLinks: true, indentSize: isLark ? 2 : 4, singleMarker: isLark });
   if (!ol.length) ol = ["- N/A"];
 
@@ -479,11 +511,13 @@ function buildReport(cfg){
     text = "**" + (String(cfg.name || "").trim() || "Daily") + " - " + formatDate(cfg.date) + "**\n\n";
     text += "**YESTERDAY**\n" + (yl.length ? yl.join("\n") + "\n" : "");
     text += "**TODAY**\n" + (tl.length ? tl.join("\n") + "\n" : "");
+    text += "**GOOD**\n" + gl.join("\n") + "\n";
     text += "**OBSTACLES**\n" + ol.join("\n") + "\n";
   } else {
     text = "# **" + (String(cfg.name || "").trim() || "Daily") + " - " + formatDate(cfg.date) + "**\n\n";
     text += "## **YESTERDAY**\n\n" + (yl.length ? yl.join("\n") + "\n" : "") + "\n";
     text += "## **TODAY**\n\n" + (tl.length ? tl.join("\n") + "\n" : "") + "\n";
+    text += "## **GOOD**\n\n" + gl.join("\n") + "\n\n";
     text += "## **OBSTACLES**\n\n" + ol.join("\n") + "\n";
   }
 
@@ -491,7 +525,7 @@ function buildReport(cfg){
   var count = function(s){ return all.filter(function(i){ return i.state === s; }).length; };
   return {
     text: text,
-    sections: { yesterday: y, today: t, obstacles: o },
+    sections: { yesterday: y, today: t, good:g, obstacles: o },
     open: count("open"), done: count("done"), blocked: count("blocked")
   };
 }
@@ -505,7 +539,7 @@ function buildReport(cfg){
   var $ = function(id){ return document.getElementById(id); };
   var els = {
     name: $("name"), date: $("date"),
-    yesterday: $("yesterday"), today: $("today"), obstacles: $("obstacles"),
+    yesterday: $("yesterday"), today: $("today"), good: $("good"), obstacles: $("obstacles"),
     list: $("list"), output: $("output"), warn: $("warn"),
     cntY: $("cntY"), cntO: $("cntO"),
     stOpen: $("stOpen"), stDone: $("stDone"), stBlk: $("stBlk"),
@@ -514,7 +548,7 @@ function buildReport(cfg){
     optCarry: $("optCarry"), optKeepObs: $("optKeepObs"), optObsBox: $("optObsBox"),
     hist: $("hist"), histHint: $("histHint")
   };
-  var SECTION_TITLES = { yesterday: "Yesterday", today: "Today", obstacles: "Obstacles" };
+  var SECTION_TITLES = { yesterday: "Yesterday", today: "Today", good:"Good", obstacles: "Obstacles" };
   var lastText = "", lastSections = null, outputFormat = "lark";
 
   function todayIso(){
@@ -522,7 +556,17 @@ function buildReport(cfg){
     return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   }
 
-  function esc(s){ return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function esc(s){ return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
+  function linkedHtml(text){
+    var p=taskParts(text);
+    var base=esc(p.text).replace(/https:\/\/[^\s<>]+/g,function(u){return '<a href="'+u+'">'+u+'</a>';});
+    return base + (p.links.length ? (base ? " " : "") + "(" + p.links.map(function(x){return '<a href="'+esc(x.url)+'">'+esc(x.id)+'</a>';}).join(", ") + ")" : "");
+  }
+  function itemHtml(it,key){
+    var h=linkedHtml(it.text);
+    return it.level===0 && !it.plain && (key==='today'||key==='yesterday') ? '<strong>'+h+'</strong>' : h;
+  }
+  function itemMark(it,key){return it.plain || key==='good' || (key==='obstacles'&&!els.optObsBox.checked) ? '' : it.state==='done'?'[x]':it.state==='blocked'?'[!]':'[ ]';}
 
   function highlight(md){
     return md.split("\n").map(function(line){
@@ -542,25 +586,25 @@ function buildReport(cfg){
   }
 
   function renderLarkPreview(sections, name, date){
-    var order = ["yesterday", "today", "obstacles"];
+    var order = ["yesterday", "today", "good", "obstacles"];
     var title = esc(String(name || "").trim() || "Daily") + " - " + esc(formatDate(date));
     return '<div class="lark-preview"><div class="lark-report-title">' + title + '</div>' + order.map(function(key){
       var items = sections[key];
-      if (!items.length && key === "obstacles") items = [{ level:0, state:"open", text:"N/A", plain:true }];
+      if (!items.length && (key === "obstacles" || key === "good")) items = [{ level:0, state:"open", text:"N/A", plain:true }];
       var lines = items.map(function(it){
-        var mark = it.plain ? "" : (it.state === "done" ? "[X]" : it.state === "blocked" ? "[!]" : "[ ]");
+        var mark = itemMark(it,key);
         var bullets = ["•", "◦", "▪"];
         return '<div class="lark-line ' + (it.plain ? "plain" : it.state) + '" style="padding-left:' + (it.level * 29) + 'px">' +
           '<span class="lark-bullet">' + bullets[it.level % bullets.length] + '</span>' +
           (mark ? '<span class="lark-check">' + mark + '</span>' : '') +
-          '<span class="lark-copy">' + esc(shortenLarkTodoLinks(it.text)) + '</span></div>';
+          '<span class="lark-copy">' + itemHtml(it,key) + '</span></div>';
       }).join("");
       return '<section class="lark-section"><h3>' + SECTION_TITLES[key].toUpperCase() + '</h3>' + lines + '</section>';
     }).join("") + '</div>';
   }
 
   /* Semantic nested lists survive rich-text paste into Lark better than visual padding. */
-  function larkListHtml(items){
+  function larkListHtml(items,key){
     if (!items.length) return "";
     var index = 0;
     function renderLevel(level){
@@ -571,8 +615,8 @@ function buildReport(cfg){
           continue;
         }
         var it = items[index++];
-        var mark = it.plain ? "" : (it.state === "done" ? "[X]" : it.state === "blocked" ? "[!]" : "[ ]");
-        html += '<li>' + (mark ? mark + '&nbsp;' : '') + esc(shortenLarkTodoLinks(it.text));
+        var mark = itemMark(it,key);
+        html += '<li>' + (mark ? mark + '&nbsp;' : '') + itemHtml(it,key);
         if (index < items.length && items[index].level > level) html += renderLevel(level + 1);
         html += '</li>';
       }
@@ -582,14 +626,14 @@ function buildReport(cfg){
   }
 
   function buildLarkClipboardHtml(sections, name, date){
-    var order = ["yesterday", "today", "obstacles"];
+    var order = ["yesterday", "today", "good", "obstacles"];
     var title = esc(String(name || "").trim() || "Daily") + " - " + esc(formatDate(date));
     var html = '<div><strong>' + title + '</strong></div><br>';
     order.forEach(function(key){
       var items = sections[key];
-      if (!items.length && key === "obstacles") items = [{ level:0, state:"open", text:"N/A", plain:true }];
-      html += '<div><strong>' + SECTION_TITLES[key].toUpperCase() + '</strong></div>';
-      html += larkListHtml(items);
+      if (!items.length && (key === "obstacles" || key === "good")) items = [{ level:0, state:"open", text:"N/A", plain:true }];
+      html += '<div style="margin-top:16px"><strong>' + SECTION_TITLES[key].toUpperCase() + '</strong></div>';
+      html += larkListHtml(items,key);
     });
     return '<div style="font-family:Arial,sans-serif">' + html + '</div>';
   }
@@ -598,7 +642,7 @@ function buildReport(cfg){
     try{
       localStorage.setItem(KEY, JSON.stringify({
         name: els.name.value, date: els.date.value,
-        yesterday: els.yesterday.value, today: els.today.value, obstacles: els.obstacles.value,
+        yesterday: els.yesterday.value, today: els.today.value, good:els.good.value, obstacles: els.obstacles.value,
         carry: els.optCarry.checked, keepObs: els.optKeepObs.checked, obsBox: els.optObsBox.checked,
         outputFormat: outputFormat
       }));
@@ -615,6 +659,7 @@ function buildReport(cfg){
       els.yesterday.value = s.yesterday || "";
       els.today.value = s.today || "";
       els.obstacles.value = s.obstacles || "";
+      els.good.value = s.good || "";
       if (typeof s.carry === "boolean") els.optCarry.checked = s.carry;
       if (typeof s.keepObs === "boolean") els.optKeepObs.checked = s.keepObs;
       if (typeof s.obsBox === "boolean") els.optObsBox.checked = s.obsBox;
@@ -661,7 +706,7 @@ function buildReport(cfg){
   function render(){
     var res = buildReport({
       name: els.name.value, date: els.date.value,
-      yesterday: els.yesterday.value, today: els.today.value, obstacles: els.obstacles.value,
+      yesterday: els.yesterday.value, today: els.today.value, good:els.good.value, obstacles: els.obstacles.value,
       obstacleBox: els.optObsBox.checked, format: outputFormat
     });
     lastText = res.text;
@@ -716,7 +761,7 @@ function buildReport(cfg){
     if (!b) return;
     var x = getHistory()[+b.getAttribute("data-h")];
     if (!x) return;
-    copyText(x.text, b);
+    if(x.raw && x.raw.larkHtml && outputFormat === "lark" && fallbackRich(x.raw.larkHtml,x.text)){b.textContent="Copied ✓";setTimeout(function(){b.textContent="Copy";},1600);}else copyText(x.text,b);
   });
 
   /* Tab / Shift+Tab indents; Enter keeps indentation and bullet; Escape releases the field */
@@ -795,6 +840,11 @@ function buildReport(cfg){
     } catch(e){ return false; }
   }
 
+  function fallbackRich(html,text){
+    var handler=function(e){e.preventDefault();e.clipboardData.setData('text/html',html);e.clipboardData.setData('text/plain',text);};
+    document.addEventListener('copy',handler);
+    try{return document.execCommand('copy');}catch(e){return false;}finally{document.removeEventListener('copy',handler);}
+  }
   function copyCurrent(){
     if (outputFormat !== "lark"){
       copyText(lastText, els.copy);
@@ -811,24 +861,83 @@ function buildReport(cfg){
         els.copy.textContent = "Copied \u2713";
         els.copy.className = "btn ok";
         setTimeout(function(){ els.copy.textContent = orig; els.copy.className = "btn primary"; }, 1600);
-      }, function(){ copyText(lastText, els.copy); });
+      }, function(){ if(!fallbackRich(html,lastText)) { els.warn.className='warn'; els.warn.textContent='Rich-text copy failed. Use Chrome/Edge on localhost or HTTPS and allow clipboard access.'; } else { els.copy.textContent='Copied ✓'; setTimeout(function(){els.copy.textContent='Copy Lark';},1600); } });
     } else {
-      copyText(lastText, els.copy);
+      if(fallbackRich(buildLarkClipboardHtml(lastSections,els.name.value,els.date.value),lastText)){els.copy.textContent='Copied ✓';setTimeout(function(){els.copy.textContent='Copy Lark';},1600);}else{els.warn.className='warn';els.warn.textContent='Rich-text copy unavailable; use Chrome/Edge on localhost or HTTPS.';}
     }
   }
 
   function startNextDay(){
     if (!els.today.value.trim() && !els.yesterday.value.trim()) return;
     if (!confirm("Save today's note to Past days, move TODAY into YESTERDAY and advance the date?")) return;
-    pushHistory({ date: els.date.value, text: lastText });
+    pushHistory({ date: els.date.value, text: lastText, raw:snapshot() });
     var carried = els.optCarry.checked ? carryUnfinished(els.today.value) : "";
     els.yesterday.value = formatItems(parseSection(els.today.value)).join("\n");
     els.today.value = carried;
     if (!els.optKeepObs.checked) els.obstacles.value = "";
+    els.good.value = "";
     els.date.value = addDays(els.date.value, 1);
     render(); renderHistory();
     els.today.focus();
   }
+
+  var repoStatus = $("repoStatus"), token = "", cloudDates = [], busy = false;
+  var API = "https://api.github.com/repos/huynhuyenthi/personalDNS-data";
+  var BRANCH = "main";
+  function snapshot(){
+    var cfg={name:els.name.value,date:els.date.value,yesterday:els.yesterday.value,today:els.today.value,good:els.good.value,obstacles:els.obstacles.value,obstacleBox:els.optObsBox.checked};
+    return Object.assign({},cfg,{submittedAt:new Date().toISOString(),options:{carry:els.optCarry.checked,keepObs:els.optKeepObs.checked,outputFormat:outputFormat},markdown:buildReport(Object.assign({},cfg,{format:'markdown'})).text,larkHtml:buildLarkClipboardHtml(lastSections,cfg.name,cfg.date)});
+  }
+
+  function encode64(text){var bytes=new TextEncoder().encode(text), binary=""; for(var i=0;i<bytes.length;i++)binary+=String.fromCharCode(bytes[i]);return btoa(binary);}
+  function decode64(text){return new TextDecoder().decode(Uint8Array.from(atob(text.replace(/\s/g,"")),function(c){return c.charCodeAt(0);}));}
+  async function api(path,method,body,allow404){
+    if(!token)throw new Error("Connect GitHub first.");
+    var res=await fetch(API+path,{method:method||"GET",headers:{Authorization:"Bearer "+token,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined,cache:"no-store"});
+    if(allow404&&res.status===404)return null;
+    if(!res.ok){var e=new Error("GitHub HTTP "+res.status+". Check token permissions, repository and branch.");e.status=res.status;throw e;}
+    return res.json();
+  }
+  function pathFor(date){if(!/^\d{4}-\d{2}-\d{2}$/.test(date))throw new Error("Choose a valid date.");return "daily-logs/"+date.slice(0,4)+"/"+date.slice(5,7)+"/"+date+".json";}
+  function contentPath(date){return "/contents/"+pathFor(date);}
+  function renderCloud(){ $("cloudHist").innerHTML=cloudDates.map(function(d){return '<li><span class="d">'+esc(formatDate(d))+'</span><button class="btn" data-cloud="'+d+'">Load</button></li>';}).join(""); }
+  async function refreshCloud(){
+    var tree=await api("/git/trees/"+BRANCH+"?recursive=1");
+    if(tree.truncated)throw new Error("Repository tree is too large to list completely.");
+    cloudDates=tree.tree.map(function(x){var m=x.path.match(/^daily-logs\/\d{4}\/\d{2}\/(\d{4}-\d{2}-\d{2})\.json$/);return m&&m[1];}).filter(Boolean).sort().reverse();renderCloud();
+  }
+  function setBusy(value){busy=value;["btnSubmit","connectCloud","disconnectCloud","refreshCloud","loadLatest"].forEach(function(k){$(k).disabled=value;});}
+  async function loadCloud(date){
+    if(busy)return;
+    if(!confirm("Replace the current draft with the latest submitted report for "+date+"?"))return;
+    setBusy(true);
+    try{var f=await api(contentPath(date)+"?ref="+BRANCH);var log=JSON.parse(decode64(f.content));var x=log.submissions[log.submissions.length-1];if(!x||log.date!==date)throw new Error("Invalid log.");
+      ["name","date","yesterday","today","good","obstacles"].forEach(function(k){els[k].value=x[k]||"";});els.optObsBox.checked=x.obstacleBox!==false;
+      if(x.options){els.optCarry.checked=x.options.carry!==false;els.optKeepObs.checked=x.options.keepObs!==false;outputFormat=x.options.outputFormat==="markdown"?"markdown":"lark";}
+      render();repoStatus.textContent="Loaded "+date+" · "+x.submittedAt;
+    }catch(e){repoStatus.textContent="Load failed: "+e.message;}finally{setBusy(false);}
+  }
+  $("btnRepo").addEventListener("click",function(){$("githubSettings").open=true;$("githubToken").focus();});
+  $("connectCloud").addEventListener("click",async function(){if(busy)return;setBusy(true);token=$("githubToken").value.trim();$("githubToken").value="";try{var repo=await api("");if(!repo.private)throw new Error("Data repository must be private.");await refreshCloud();repoStatus.textContent="Connected · "+cloudDates.length+" saved days";$("btnRepo").textContent="GitHub connected";$("githubSettings").open=false;}catch(e){token="";cloudDates=[];renderCloud();repoStatus.textContent="Connection failed: "+e.message;$("btnRepo").textContent="Connect GitHub";}finally{setBusy(false);}});
+  $("disconnectCloud").addEventListener("click",function(){token="";$("githubToken").value="";cloudDates=[];renderCloud();repoStatus.textContent="Disconnected";$("btnRepo").textContent="Connect GitHub";});
+  $("refreshCloud").addEventListener("click",async function(){if(busy)return;setBusy(true);try{await refreshCloud();repoStatus.textContent="Connected · "+cloudDates.length+" saved days";}catch(e){repoStatus.textContent=e.message;}finally{setBusy(false);}});
+  $("loadLatest").addEventListener("click",function(){if(cloudDates.length)loadCloud(cloudDates[0]);else repoStatus.textContent="Connect GitHub or refresh history first. No saved days available.";});
+  $("cloudHist").addEventListener("click",function(e){var b=e.target.closest("[data-cloud]");if(b)loadCloud(b.dataset.cloud);});
+  $("btnSubmit").addEventListener("click",async function(){
+    if(busy)return;if(!token){repoStatus.textContent="Connect GitHub first.";$("githubSettings").open=true;return;}
+    var entry=snapshot();setBusy(true);repoStatus.textContent="Saving to GitHub…";
+    try{var path=contentPath(entry.date);var saved;
+      for(var attempt=0;attempt<3;attempt++){
+        var f=await api(path+"?ref="+BRANCH,"GET",null,true);
+        var log=f?JSON.parse(decode64(f.content)):{date:entry.date,submissions:[]};
+        if(log.date!==entry.date||!Array.isArray(log.submissions))throw new Error("Unexpected existing log format; not overwritten.");
+        log.submissions.push(entry);
+        var body={message:"Daily Scrum: "+entry.date,content:encode64(JSON.stringify(log,null,2)+"\n"),branch:BRANCH};if(f)body.sha=f.sha;
+        try{saved=await api(path,"PUT",body);break;}catch(e){if((e.status===409||e.status===422)&&attempt<2)continue;throw e;}
+      }
+      pushHistory({date:entry.date,text:entry.markdown,raw:entry});renderHistory();if(!cloudDates.includes(entry.date))cloudDates.push(entry.date);cloudDates.sort().reverse();renderCloud();repoStatus.textContent="Saved · "+entry.date+" · commit "+saved.commit.sha.slice(0,7)+" · "+new Date().toLocaleString();
+    }catch(e){repoStatus.textContent="Save failed: "+e.message;}finally{setBusy(false);}
+  });
 
   var SAMPLE_Y = [
     "- [X] Meet with Tri Nguyen to catch up Sapo Metrics & Zalo OA Low Stock Alert",
@@ -848,9 +957,9 @@ function buildReport(cfg){
     "    - Launch channels"
   ].join("\n");
 
-  ["name", "yesterday", "today", "obstacles"].forEach(function(k){ els[k].addEventListener("input", render); });
+  ["name", "yesterday", "today", "good", "obstacles"].forEach(function(k){ els[k].addEventListener("input", render); });
   ["date", "optCarry", "optKeepObs", "optObsBox"].forEach(function(k){ els[k].addEventListener("change", render); });
-  [els.yesterday, els.today, els.obstacles].forEach(function(ta){ ta.addEventListener("keydown", handleKeys); });
+  [els.yesterday, els.today, els.good, els.obstacles].forEach(function(ta){ ta.addEventListener("keydown", handleKeys); });
 
   els.copy.addEventListener("click", function(){
     copyCurrent();
@@ -865,7 +974,7 @@ function buildReport(cfg){
   els.next.addEventListener("click", startNextDay);
   els.clearToday.addEventListener("click", function(){ els.today.value = ""; render(); els.today.focus(); });
   els.sample.addEventListener("click", function(){
-    els.yesterday.value = SAMPLE_Y; els.today.value = SAMPLE_T; els.obstacles.value = ""; render();
+    els.yesterday.value = SAMPLE_Y; els.today.value = SAMPLE_T; els.good.value = ""; els.obstacles.value = ""; render();
   });
   document.addEventListener("keydown", function(e){
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter"){ e.preventDefault(); copyCurrent(); }
